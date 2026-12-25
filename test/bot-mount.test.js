@@ -804,3 +804,56 @@ test('intent suffix shares the prompt budget and L0 counters describe only compl
   assert.equal(result.l0_omitted_count, 300 - result.l0_injected_count);
   assert.equal(f.store.getDetail(f.cid, f.owner).messages[1].l0_source_count, 300);
 });
+
+for (const [name, sources] of [
+  ['existing knowledge plus untyped context', [
+    ['SEARCH_MEDIAS', { medias: [{ sourceType: 1, title: 'Synthetic source', id: 'synthetic-material' }] }],
+    ['CONTEXT_REFERENCES', { 7: [{ title: 'Synthetic source' }] }],
+  ]],
+  ['numeric-string search media', [
+    ['SEARCH_MEDIAS', { medias: [{ sourceType: '1', title: 'Synthetic source' }] }],
+  ]],
+  ['keyed-only knowledge', [
+    ['CONTEXT_REFERENCES', { 7: [{ sourceType: '1', title: 'Synthetic source', knowledgeBaseId: 'synthetic-kb' }] }],
+  ]],
+]) {
+  for (const durable of [false, true]) {
+    test(`expanded knowledge_agent ${durable ? 'task' : 'direct'} keeps ${name}`, async t => {
+      const { parseIMAWebAgentStream } = require('../src/ima-upstream-protocol');
+      const { classifyIMAKnowledgeAgentSource } = require('../src/ima-knowledge-agent-contract');
+      const f = await fixture(t, { mode: 'knowledge_agent', async *stream() {
+        const frames = [...sources, ['MESSAGE', { Text: 'Synthetic answer' }], ['COMPLETED', { Code: 0 }]];
+        const response = new Response(frames.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(''));
+        yield* parseIMAWebAgentStream(response, { sourceClassifier: (item, event) =>
+          classifyIMAKnowledgeAgentSource(item, { expectedKnowledgeScopeRef: scope, sourceEventName: event.eventName }).kind });
+      } });
+      const body = { retrieval_policy: 'knowledge_agent', source_decision_digest: hash('synthetic-pa3-decision'),
+        recent_context_ref: null, recent_context_binding: null };
+      let done;
+      if (durable) {
+        const route = '/internal/provider-a/tasks';
+        const posted = await f.post(route, body);
+        assert.equal(posted.status, 202);
+        const { task } = await posted.json();
+        let snapshot;
+        await until(async () => {
+          snapshot = await (await f.request(route + '/' + task.id)).json();
+          return ['succeeded', 'failed', 'indeterminate'].includes(snapshot.task.status);
+        });
+        assert.equal(snapshot.task.status, 'succeeded', JSON.stringify(snapshot.snapshot.events.at(-2)));
+        done = snapshot.snapshot.events.find(event => event.event === 'done')?.data;
+      } else {
+        const response = await f.post(undefined, body, undefined, { headers: { accept: 'text/event-stream' } });
+        assert.equal(response.status, 200);
+        const sse = await response.text();
+        const match = /^event: done\ndata: (.+)$/m.exec(sse);
+        assert.ok(match, sse);
+        done = JSON.parse(match[1]);
+      }
+      assert.equal(done.knowledge_source_count, 1);
+      assert.equal(done.source_count, 1);
+      assert.equal(done.web_source_count, 0);
+      assert.equal(f.calls.length, 1);
+    });
+  }
+}

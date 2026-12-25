@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { normalizeIMASourceType } = require('./ima-upstream-protocol');
 const {
   ANSWER_PROFILE_CLASSIC,
   buildIMAInitSessionBody,
@@ -105,7 +106,7 @@ function classifyIMAKnowledgeAgentSource(item, {
   if (!item || typeof item !== 'object' || Array.isArray(item)) {
     return Object.freeze({ kind: 'unknown', scope: 'unproved' });
   }
-  const sourceType = Number(item.sourceType);
+  const sourceType = normalizeIMASourceType(item.sourceType);
   if (sourceType === 0) return Object.freeze({ kind: 'web', scope: 'not_applicable' });
   if (item.sourceType === undefined
       && isFirstPartyDefaultWebSource(item, sourceEventName)) {

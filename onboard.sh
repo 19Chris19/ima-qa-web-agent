@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+unset NODE_OPTIONS NODE_PATH NODE_TLS_REJECT_UNAUTHORIZED
 umask 077
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 VERSION=v22.22.3
