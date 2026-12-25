@@ -2482,3 +2482,170 @@ test('web intent without a web source stays unverified and a classic conversatio
     assert.equal(dispatched, 1);
   });
 });
+
+test('capacity reports only confirmed login expiry from a complete pool snapshot', async () => {
+  const { WebReadiness } = require('../src/web-readiness');
+  const { knowledgeAgentContractDigest } = require('../src/ima-knowledge-agent-contract');
+  const directory = { persistenceReady: true, load: () => ({ settings: { webMode: 'knowledge_agent' } }) };
+  const pool = { now: () => 100, accounts: [] };
+  let rows = [];
+  directory.listAccounts = () => rows;
+  const readiness = Object.assign(Object.create(WebReadiness.prototype), { directory, pool, jobs: new Map() });
+  function setAccounts(codes, overrides = []) {
+    rows = codes.map((code, i) => ({ id: String(i), health: { last_check_code: code } }));
+    pool.accounts = rows.map(({ id }, i) => ({ id, maxConcurrent: 1, activeRequests: 0, cooldownUntil: 0,
+      knowledgeBaseId: 'synthetic-kb', principalFingerprint: 'synthetic',
+      webQualification: { contract: knowledgeAgentContractDigest(), principalFingerprint: 'synthetic',
+        scope: crypto.createHash('sha256').update('synthetic-kb').digest('hex'), requests: 1, terminals: 1 },
+      ...overrides[i] }));
+  }
+  const config = { ...baseConfig, qaProvider: 'ima-web-agent',
+    security: { ...baseConfig.security, internalServiceToken: 'synthetic-service-token' } };
+  await withServer(makeApp({ config, webReadiness: readiness }), async base => {
+    const read = async () => {
+      const response = await fetch(base + '/internal/provider-a/capacity', {
+        headers: { Authorization: 'Bearer synthetic-service-token' } });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    setAccounts(['ok', 'auth_expired']);
+    const partial = await read();
+    assert.equal(partial.expiredAccounts, 1);
+    assert.equal(partial.eligibleAccounts, 1);
+    assert.equal(partial.policies.knowledge_agent.max_concurrent, 1);
+    setAccounts(['auth_expired', 'auth_expired']);
+    const all = await read();
+    assert.equal(all.expiredAccounts, all.totalAccounts);
+    assert.equal(all.eligibleAccounts, 0);
+    setAccounts(['auth_expired', 'auth_rejected', 'auth_expired', 'auth_expired', 'auth_expired', 'network_timeout', 'account_not_checked'],
+      [{}, {}, { disabled: true }, { cooldownUntil: 200 }, { activeRequests: 1 }, { webQualification: null }, { webQualification: null }]);
+    const mixed = await read();
+    assert.equal(mixed.eligibleAccounts, 0);
+    assert.equal(mixed.expiredAccounts, 1);
+    directory.persistenceReady = false;
+    assert.equal(Object.hasOwn(await read(), 'expiredAccounts'), false);
+    directory.persistenceReady = true;
+    rows.pop();
+    assert.equal(Object.hasOwn(await read(), 'expiredAccounts'), false);
+    rows.push({ id: 'unknown', health: { last_check_code: 'auth_expired' } });
+    assert.equal(Object.hasOwn(await read(), 'expiredAccounts'), false);
+  });
+});
+
+test('internal deep ask streams only base events unless chat presentation is requested', async () => {
+  const app = makeApp({
+    config: { ...baseConfig, qaProvider: 'ima-web-agent',
+      security: { ...baseConfig.security, internalServiceToken: 'synthetic-service-token' } },
+    imaWebAgentClient: { async *streamAsk() {
+      yield { type: 'process', phase: 'knowledge', status: 'running' };
+      yield { type: 'process', phase: 'unknown_synthetic_phase' };
+      yield { type: 'selection', modelSelection: { name: 'Synthetic model' } };
+      yield { type: 'sources', sources: [{ title: 'Synthetic source' }], sourceKinds: ['knowledge'] };
+      yield { type: 'suggestions', suggestions: ['Synthetic follow-up'] };
+      yield { type: 'delta', text: 'Synthetic answer.' };
+      yield { type: 'done' };
+    } },
+  });
+  await withServer(app, async base => {
+    const stream = async (route, query = '') => {
+      const response = await fetch(base + route + query, { method: 'POST', headers: {
+        authorization: 'Bearer synthetic-service-token', accept: 'text/event-stream', 'content-type': 'application/json',
+      }, body: JSON.stringify({ question: 'Synthetic question' }) });
+      assert.equal(response.status, 200);
+      return Array.from((await response.text()).matchAll(/^event: (.+)$/gm), match => match[1]);
+    };
+    assert.deepEqual(await stream('/internal/provider-a/deep-ask'), ['conversation', 'sources', 'delta', 'done']);
+    for (const events of [
+      await stream('/internal/provider-a/deep-ask', '?presentation=chat_v1'),
+      await stream('/api/ask'),
+    ]) {
+      assert.ok(events.includes('process'));
+      assert.ok(events.includes('suggestions'));
+      assert.equal(events.at(-1), 'done');
+    }
+  });
+});
+
+test('admin can look up a redacted ask trace by the response requestId', async () => {
+  const app = makeApp({
+    config: { ...baseConfig, qaProvider: 'ima-web-agent',
+      security: { ...baseConfig.security, adminToken: 'synthetic-admin', internalServiceToken: 'synthetic-service-token' } },
+    imaWebAgentClient: { async *streamAsk({ onDispatch, question }) {
+      yield { type: 'route', accountId: 'synthetic-private-account' };
+      onDispatch();
+      yield { type: 'sources', sources: [{ title: 'synthetic-private-title' }] };
+      if (question === 'synthetic-failure') return;
+      yield { type: 'delta', text: 'synthetic-private-answer' };
+      yield { type: 'done' };
+    } },
+  });
+  await withServer(app, async base => {
+    const ask = async (question, accept) => {
+      const response = await fetch(base + '/internal/provider-a/deep-ask', { method: 'POST', headers: {
+        authorization: 'Bearer synthetic-service-token', accept, 'content-type': 'application/json',
+      }, body: JSON.stringify({ question }) });
+      const body = await response.text();
+      const requestId = accept === 'application/json' ? JSON.parse(body).requestId : body.match(/"requestId":"([^"]+)"/)[1];
+      assert.equal(response.headers.get('X-Request-Id'), requestId);
+      return base + '/api/admin/ask-traces/' + requestId;
+    };
+    const read = async url => {
+      const response = await fetch(url, { headers: { authorization: 'Bearer synthetic-admin' } });
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      assert.doesNotMatch(body, /synthetic-private|synthetic-service-token/);
+      return JSON.parse(body);
+    };
+    const url = await ask('synthetic-private-question', 'application/json');
+    assert.equal((await fetch(url, { headers: { authorization: 'Bearer synthetic-service-token' } })).status, 401);
+    const row = await read(url);
+    assert.equal(row.entrypoint, '/internal/provider-a/deep-ask');
+    assert.equal(row.protocol, 'legacy');
+    assert.equal(row.sourceCount, 1);
+    assert.equal(row.status, 'succeeded');
+    for (const field of ['receivedAt', 'accountAcquiredAt', 'dispatchedAt', 'firstUpstreamEventAt',
+      'firstDeltaAt', 'upstreamTerminalAt', 'terminalAt', 'savedAt']) assert.equal(typeof row[field], 'number', field);
+    assert.equal(row.disconnectedAt, null);
+    const failure = await read(await ask('synthetic-failure', 'text/event-stream'));
+    assert.equal(failure.status, 'failed');
+    assert.equal(failure.failureReason, 'upstream_terminal_missing');
+    assert.equal(failure.firstDeltaAt, null);
+    assert.equal(failure.savedAt, null);
+  });
+});
+
+test('ask trace distinguishes a disconnect before the upstream terminal and rotates old entries', async () => {
+  const app = makeApp({
+    config: { ...baseConfig, qaProvider: 'ima-web-agent' },
+    imaWebAgentClient: { async *streamAsk({ onDispatch, signal }) {
+      onDispatch();
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    } },
+  });
+  await withServer(app, async base => {
+    const controller = new AbortController();
+    const response = await fetch(base + '/api/ask', { method: 'POST', signal: controller.signal,
+      headers: { accept: 'text/event-stream', 'content-type': 'application/json', connection: 'close' },
+      body: JSON.stringify({ question: 'Synthetic disconnect' }),
+    });
+    assert.equal(response.status, 200);
+    const requestId = response.headers.get('X-Request-Id');
+    controller.abort();
+    const metrics = app.locals.operationsMetrics;
+    await waitFor(() => metrics.getAskTrace(requestId)?.status === 'disconnected');
+    const trace = metrics.getAskTrace(requestId);
+    assert.equal(trace.failureReason, 'client_disconnected');
+    assert.equal(typeof trace.dispatchedAt, 'number');
+    assert.equal(typeof trace.disconnectedAt, 'number');
+    assert.equal(trace.upstreamTerminalAt, null);
+    assert.equal(trace.savedAt, null);
+
+    let newest;
+    for (let index = 0; index < 512; index++) {
+      newest = crypto.randomUUID();
+      metrics.startAsk(newest, '/api/ask', 'legacy');
+    }
+    assert.equal(metrics.getAskTrace(requestId), null);
+    assert.equal(metrics.getAskTrace(newest).status, 'pending');
+  });
+});

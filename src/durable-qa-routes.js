@@ -6,13 +6,15 @@ const { fault } = require('./durable-qa-store');
 
 function registerDurableQARoutes(app, { tasks, config, conversations, webReadiness,
   ordinaryAuth, internalAuth, requireApiToken, requireInternalServiceToken, getConversationOwnerKey, validateAskRequest, admit,
-  botCompatibility, assertBotPolicy, assertBotMode, checkMaintenance = () => {} }) {
+  botCompatibility, assertBotPolicy, assertBotMode, observeAskRequest, checkMaintenance = () => {} }) {
   for (const [base, scope, auth] of [
     ['/api/tasks', 'ordinary', ordinaryAuth || requireApiToken(config.security?.apiToken)],
     ['/internal/provider-a/tasks', 'internal', internalAuth || requireInternalServiceToken(config.security?.internalServiceToken)],
   ]) {
     const router = express.Router();
-    router.use(auth, (req, res, next) => {
+    router.use(auth);
+    if (observeAskRequest) router.post('/', observeAskRequest(base, true));
+    router.use((req, res, next) => {
       res.setHeader('Cache-Control', 'no-store');
       if (!tasks?.available) return res.status(503).json({ error: 'task_store_unavailable', failureReason: 'task_store_unavailable' });
       if (req.query.presentation !== undefined && req.query.presentation !== 'chat_v1')
@@ -26,6 +28,7 @@ function registerDurableQARoutes(app, { tasks, config, conversations, webReadine
         if (res.headersSent) { res.end(); return; }
         const code = /^[a-z_]{1,64}$/u.test(error.code || '') ? error.code :
           error.statusCode === 404 ? 'conversation_not_found' : error.statusCode === 409 ? 'conversation_busy' : 'task_request_failed';
+        res.locals.askFailureReason = code;
         res.status(error.statusCode || 503).json({ error: code, failureReason: code });
       }
     };
@@ -69,6 +72,8 @@ function registerDurableQARoutes(app, { tasks, config, conversations, webReadine
         else if (upstream.kernelVersion) throw fault('model_selection_required', 409);
         if (!validation.botContract && input.retrieval_policy === 'knowledge_agent' && conversation.mode !== 'knowledge_agent') throw fault('conversation_mode_conflict', 409);
       } });
+      res.locals.acceptedAskTaskId = result.task.id;
+      res.setHeader('X-Request-Id', result.task.id);
       res.status(result.isNew ? 202 : 200).json({ task: result.task });
     }));
     router.get('/', route((req, res) => {

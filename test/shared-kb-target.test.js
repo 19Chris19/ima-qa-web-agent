@@ -44,16 +44,16 @@ test('only canonical official share links are allowed', () => {
     assert.throws(() => parseShareUrl(input), /official_share_url_required/);
   }
 });
-test('parse the confirmed official metadata without running JavaScript', () => {
-  const target = parseShareHtml(fixture(), url);
+test('parse the confirmed official metadata without running JavaScript', async () => {
+  const target = await parseShareHtml(fixture(), url);
   assert.equal(target.knowledgeBaseId, '123456789');
   assert.equal(target.name, 'Synthetic library');
   assert.equal(target.membership, 'not_joined');
-  assert.equal(parseShareHtml(fixture({ role: 100 }), url).membership, 'joined');
-  assert.equal(parseShareHtml(fixture({ role: 42 }), url).membership, 'unknown');
-  assert.throws(() => parseShareHtml(fixture({ id: shareId }), url), /share_metadata_unverified/);
-  assert.throws(() => parseShareHtml(fixture({ share: 'b'.repeat(64) }), url), /share_metadata_unverified/);
-  assert.throws(() => parseShareHtml('<script>process.exit()</script>', url), /share_metadata_unverified/);
+  assert.equal((await parseShareHtml(fixture({ role: 100 }), url)).membership, 'joined');
+  assert.equal((await parseShareHtml(fixture({ role: 42 }), url)).membership, 'unknown');
+  await assert.rejects(() => parseShareHtml(fixture({ id: shareId }), url), /share_metadata_unverified/);
+  await assert.rejects(() => parseShareHtml(fixture({ share: 'b'.repeat(64) }), url), /share_metadata_unverified/);
+  await assert.rejects(() => parseShareHtml('<script>process.exit()</script>', url), /share_metadata_unverified/);
 });
 test('reject redirects, oversized responses and mismatched bindings', async () => {
   assert.equal((await resolveSharedTarget(url, { fetchImpl: async () => new Response(fixture()), expectedId: '123456789' })).knowledgeBaseId, '123456789');

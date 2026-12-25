@@ -6,7 +6,6 @@ const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
 const zlib = require('node:zlib');
-const { parse } = require('parse5');
 const { webUrl } = require('./chat-presentation');
 
 const LIMITS = Object.freeze({ html: 256 * 1024, image: 512 * 1024, timeout: 3000, redirects: 2 });
@@ -173,7 +172,8 @@ async function requestPublic(value, { signal, permit, image = false, lookup = re
     return { bytes, type, url: url.href };
   }
 }
-function coverFromHead(bytes, pageUrl) {
+async function coverFromHead(bytes, pageUrl) {
+  const { parse } = await import('parse5');
   const document = parse(bytes.toString('utf8'));
   const html = document.childNodes.find(n => n.tagName === 'html');
   const head = html?.childNodes.find(n => n.tagName === 'head');
@@ -191,7 +191,7 @@ function coverFromHead(bytes, pageUrl) {
 }
 async function fetchCover(url, { signal, permit, ...transport } = {}) {
   const page = await requestPublic(url, { signal, permit, ...transport });
-  const image = coverFromHead(page.bytes, page.url);
+  const image = await coverFromHead(page.bytes, page.url);
   if (!image) throw failure('no_image');
   return requestPublic(image, { signal, permit, image: true, ...transport });
 }
