@@ -61,13 +61,13 @@
   ],
   "license": "MIT",
   "overrides": {
-    "qs": "^6.16.0"
+    "qs": "~6.16.1"
   },
   "dependencies": {
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
-    "express": "^4.21.2",
-    "parse5": "^7.3.0",
+    "express": "^4.22.3",
+    "parse5": "^8.1.1",
     "pdf-parse": "^2.4.5",
     "playwright-core": "^1.62.1",
     "proper-lockfile": "^4.1.2"

@@ -74,7 +74,7 @@ at `af9627c` merged cancellation fix `1f7827a6c26e0f78f8a677156821da5e21fad02b`
 as `8248c1de65baf65877d8a80f85074457f7452c7c`.
 
 - Clean dependency install: `npm ci --ignore-scripts --no-audit --no-fund`, 123 packages installed. Install hooks and vulnerability audit were not run.
-- Integrated full regression: `PROVIDER_ADMIN_CONTRACT_ROOT=/Users/a123/Developer/provider-management-20261006 npm test`, **406 passed, zero failures/skips**. The explicit root includes the opt-in admin contract test.
+- Integrated full regression: `PROVIDER_ADMIN_CONTRACT_ROOT="$CONTRACT_CHECKOUT" npm test`, **406 passed, zero failures/skips**. The explicit root includes the opt-in admin contract test.
 - No Docker build/start, helper connection, private configuration/runtime read, real login/question, push or release was performed. Earlier container evidence below belongs to its stated older revision, not this integrated candidate.
 - Public behavior remains one bounded readiness probe, separate from the login deadline; no Air seven-mode qualification was imported. See ACCOUNT_ENROLLMENT.md for cancellation and retained-account semantics.
 

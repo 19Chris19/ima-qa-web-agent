@@ -64,6 +64,35 @@ function createApp({
   const app = express();
   const operationsMetrics = new OperationsMetrics();
   app.locals.operationsMetrics = operationsMetrics;
+  const observeAskRequest = (entrypoint, taskSubmission = false) => (req, res, next) => {
+    const receivedAt = Date.now();
+    req.askRequestId = crypto.randomUUID();
+    const createTrace = () => operationsMetrics.startAsk(req.askRequestId, entrypoint, taskSubmission ? req.askProtocol || 'undetermined' : 'legacy', receivedAt);
+    const trace = taskSubmission ? null : createTrace();
+    req.askTrace = trace;
+    res.setHeader('X-Request-Id', req.askRequestId);
+    res.once('finish', () => {
+      if (res.locals.acceptedAskTaskId) return;
+      const record = taskSubmission ? createTrace() : trace;
+      if (res.statusCode >= 400 && !record?.failureReason) {
+        operationsMetrics.failAsk(record, res.locals.askFailureReason || ({ 400: 'invalid_request', 404: 'not_found', 409: 'conflict',
+          429: 'rate_limited', 503: 'unavailable', 504: 'timeout' })[res.statusCode]);
+      }
+      operationsMetrics.finishAsk(record, res.statusCode >= 400 || record?.failureReason ? 'failed' : 'succeeded');
+    });
+    res.once('close', () => {
+      if (res.writableFinished) return;
+      if (res.locals.acceptedAskTaskId) {
+        operationsMetrics.mark(durableTasks?.traceTask(durableTasks.store.tasks.get(res.locals.acceptedAskTaskId)), 'disconnectedAt');
+        return;
+      }
+      const record = taskSubmission ? createTrace() : trace;
+      operationsMetrics.mark(record, 'disconnectedAt');
+      operationsMetrics.failAsk(record, 'client_disconnected');
+      operationsMetrics.finishAsk(record, 'disconnected');
+    });
+    next();
+  };
   const observer = observationExporter || observation;
   botCompatibility ||= airPolicyCapacity ? createAirBotCompatibility(airPolicyCapacity) : null;
   const botExecutionCapacity = () => providerAExecutionCapacity({ pool: imaWebAgentClient, webReadiness, airPolicyCapacity });
@@ -114,6 +143,11 @@ function createApp({
       await imapyKernel.capabilities(); res.json(imapyKernel.adminStatus());
     } catch { res.status(503).json({ error: 'model_catalog_unavailable' }); }
   });
+  app.get('/api/admin/ask-traces/:requestId', createAdminAuthMiddleware(config.security?.adminToken), (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const trace = operationsMetrics.getAskTrace(req.params.requestId);
+    return trace ? res.json(trace) : res.status(404).json({ error: 'ask_trace_not_found' });
+  });
   app.get('/api/admin/model-policy', createAdminAuthMiddleware(config.security?.adminToken), (_req, res) => res.json(imapyKernel?.adminStatus() || { enabled: false }));
   app.put('/api/admin/model-policy', createAdminAuthMiddleware(config.security?.adminToken), (req, res) => {
     try { if (!imapyKernel?.enabled) throw taskFault('model_kernel_unavailable', 409);
@@ -129,16 +163,17 @@ function createApp({
     try {
       durableTasks = new DurableQATasks({
         directory: config.durableTasks?.storePath || `${config.conversations.storePath}.tasks`,
-        conversations, queue: askQueue, accountPool: imaWebAgentClient,
+        conversations, queue: askQueue, accountPool: imaWebAgentClient, operationsMetrics,
         mode: webReadiness?.mode || config.webAgent?.mode,
         routingOptions: task => botRoutingOptions(task.input.botContract, task.applicationKey || task.scope, task.ownerKey),
-        execute: ({ task, signal, res, accountLease, conversationStore: taskConversations, onDispatch, onUpstreamEvent, onUpstreamBinding, onUpstreamActivity }) => dispatchAsk({
+        execute: ({ task, askTrace, kernelScopeRef, signal, res, accountLease, conversationStore: taskConversations, onDispatch, onUpstreamEvent, onUpstreamBinding, onUpstreamActivity }) => dispatchAsk({
           config, imaClient, imaWebAgentClient, localRagClient, mimoClient, isSse: true,
           history: conversations.getHistory(task.input.conversationId, task.ownerKey),
           question: task.input.question,
-          modelSelection: task.input.modelSelection,
+          modelSelection: task.input.modelSelection, kernelScopeRef,
           upstreamQuestion: !task.input.modelSelection && task.input.source_intent === 'web_requested' ? `${task.input.question}${WEB_REQUESTED_SUFFIX}` : task.input.question,
           sourceIntent: task.input.source_intent, requestId: task.id, req: {}, res, signal,
+          askTrace,
           botContract: task.input.botContract, botCompatibility, recentContextConsumer, observation: observer, operationsMetrics,
           applicationKey: task.applicationKey || task.scope,
           mode: task.input.botContract ? conversations.require(task.input.conversationId, task.ownerKey).mode :
@@ -165,7 +200,7 @@ function createApp({
     } });
   });
   registerDurableQARoutes(app, { tasks: durableTasks, config, conversations, webReadiness,
-    ordinaryAuth, internalAuth, getConversationOwnerKey, validateAskRequest, botCompatibility, assertBotPolicy, assertBotMode,
+    ordinaryAuth, internalAuth, getConversationOwnerKey, validateAskRequest, botCompatibility, assertBotPolicy, assertBotMode, observeAskRequest,
     checkMaintenance() {
       if (qualificationMaintenanceActive()) throw taskFault('maintenance_exercise', 503);
     },
@@ -258,6 +293,7 @@ function createApp({
       ...(allocation ? { allocation: { ...allocation, available: Math.min(allocation.available, state?.schedulable ?? allocation.available) } } : {}),
       maxConcurrent: Math.min(state?.capacity ?? queue.maxConcurrent, runtimeCapacity, allocation?.maxConcurrent ?? Infinity), available: Math.min(state?.schedulable ?? 0, allocation?.available ?? Infinity),
       totalSlots: state?.totalSlots ?? 0, eligibleAccounts: state?.eligibleAccounts ?? 0,
+      ...(Number.isSafeInteger(state?.expiredAccounts) ? { expiredAccounts: state.expiredAccounts } : {}),
       totalAccounts: state?.totalAccounts ?? 0, schedulableAccounts: state?.schedulableAccounts ?? 0,
       active: allocation?.active ?? queue.activeRequests, queued: allocation?.queued ?? queue.queuedRequests,
       policies: { knowledge_agent: { max_concurrent: nativeCapacity } },
@@ -317,11 +353,13 @@ function createApp({
   });
 
   const askHandler = async (req, res) => {
-    const requestId = crypto.randomUUID();
+    const requestId = req.askRequestId;
+    const askTrace = req.askTrace;
     const isSse = wantsSse(req);
     const qualificationMaintenance = qualificationMaintenanceActive();
     if (qualificationMaintenance ||
         (!req.isInternalProviderADeepAsk && app.locals.accountPoolExerciseManager?.isMaintenanceActive?.())) {
+      operationsMetrics.failAsk(askTrace, 'maintenance_exercise');
       return rejectAskRequest({
         req,
         res,
@@ -365,6 +403,12 @@ function createApp({
         conversationId = conversations.create(ownerKey, { mode: validation.botContract ? botMode(validation.botContract) : validation.retrievalPolicy || webReadiness?.mode }).conversationId;
       }
       try {
+        if (req.isInternalProviderADeepAsk &&
+            config.imapy?.defaultTaskApplications?.includes(req.applicationKey?.slice(12)) &&
+            (conversations.getUpstream(conversationId, ownerKey).kernelVersion ||
+             durableTasks?.hasUnfinishedKernelTask(conversationId, ownerKey))) {
+          throw taskFault('kernel_task_route_required', 409);
+        }
         if (validation.botContract) assertBotMode(validation.botContract, conversations.require(conversationId, ownerKey).mode);
         if (!validation.botContract && validation.retrievalPolicy === 'knowledge_agent' &&
             conversations.require(conversationId, ownerKey).mode !== 'knowledge_agent') {
@@ -380,6 +424,7 @@ function createApp({
         }
       }
     } catch (error) {
+      if (error.code === 'kernel_task_route_required') operationsMetrics.failAsk(askTrace, error.code);
       return rejectAskRequest({
         req,
         res,
@@ -391,6 +436,7 @@ function createApp({
       });
     }
 
+    operationsMetrics.mark(askTrace, 'admittedAt');
     const { signal, cleanup, isTimedOut } = createRequestSignal(req, res, {
       timeoutMs: config.concurrency?.requestTimeoutMs,
     });
@@ -411,7 +457,7 @@ function createApp({
             sourceIntent: validation.sourceIntent,
             botContract: validation.botContract, botCompatibility, recentContextConsumer, observation: observer, operationsMetrics,
             applicationKey: req.applicationKey,
-            requestId,
+            requestId, askTrace,
             req,
             res,
             signal,
@@ -430,6 +476,9 @@ function createApp({
         } : {}) },
       );
     } catch (error) {
+      if (error instanceof QueueFullError) operationsMetrics.failAsk(askTrace, 'queue_full');
+      else if (isTimedOut()) operationsMetrics.failAsk(askTrace, 'timeout');
+      else if (!res.destroyed) operationsMetrics.failAsk(askTrace, classifyFailureReason(error));
       if (error instanceof QueueFullError) {
         return rejectAskRequest({
           req,
@@ -467,15 +516,17 @@ function createApp({
     }
   };
 
-  app.post('/api/ask', ordinaryAuth, askHandler);
+  app.post('/api/ask', ordinaryAuth, observeAskRequest('/api/ask'), askHandler);
   app.post(
     '/internal/provider-a/deep-ask',
     internalAuth,
     markInternalProviderADeepAsk,
+    observeAskRequest('/internal/provider-a/deep-ask'),
     (req, res, next) => {
       // Reject before claiming a key; askHandler rechecks after async ledger I/O.
       if (!qualificationMaintenanceActive()) return next();
-      return rejectAskRequest({ req, res, requestId: crypto.randomUUID(), statusCode: 503,
+      operationsMetrics.failAsk(req.askTrace, 'maintenance_exercise');
+      return rejectAskRequest({ req, res, requestId: req.askRequestId, statusCode: 503,
         message: '管理员正在进行账号池维护，请稍后重试', failureReason: 'maintenance_exercise' });
     },
     ...(botCompatibility ? [(req, res, next) => isExtendedBotRequest(req.body) ? requireProviderAIdempotencyKey(req, res, next) : next()] : []),
@@ -494,6 +545,12 @@ function createApp({
 
 async function dispatchAsk(context) {
   observeExecution(context, 'admitted', 'started');
+  if (context.accountLease) markAsk(context, 'accountAcquiredAt');
+  const onDispatch = context.onDispatch;
+  context.onDispatch = () => {
+    onDispatch?.();
+    markAsk(context, 'dispatchedAt');
+  };
   if (context.botContract) {
     try {
       const state = assertBotPolicy(context.botContract, context.botCompatibility);
@@ -546,6 +603,35 @@ function botQuestionPlan(question, prepared, policy) {
     sourceMessageCount: original.sourceMessageCount, selectedMessageCount: original.messages.length,
     omittedMessageCount: original.sourceMessageCount - plan.injectedMessageCount, truncationReason: 'prompt_budget',
   } : {}) };
+}
+
+function markAsk(context, field) {
+  context.operationsMetrics?.mark(context.askTrace, field);
+}
+
+function observeAskEvent(context, event) {
+  if (event.type === 'route') markAsk(context, 'accountAcquiredAt');
+  if (['route', 'session', 'profile', 'selection'].includes(event.type)) return;
+  markAsk(context, 'firstUpstreamEventAt');
+  if (event.type === 'done') markAsk(context, 'upstreamTerminalAt');
+  if (event.type === 'delta' && event.text) markAsk(context, 'firstDeltaAt');
+}
+
+function failAsk(context, error) {
+  const trace = context.askTrace;
+  if (trace?.failureReason) return;
+  context.operationsMetrics?.failAsk(trace, context.isTimedOut?.() ? 'timeout' : classifyFailureReason(error));
+}
+
+function saveAskTurn(context, turn, upstream) {
+  try {
+    if (upstream) context.conversationStore.setUpstream(turn.conversationId, upstream, turn.ownerKey);
+    appendConversationTurn(context.conversationStore, turn);
+    if (!context.durableTask) markAsk(context, 'savedAt');
+  } catch (error) {
+    context.operationsMetrics?.failAsk(context.askTrace, 'save_failed');
+    throw error;
+  }
 }
 
 function observeExecution(context, stage, outcome, error) {
@@ -742,7 +828,7 @@ function createInternalIdempotencyMiddleware({ ledger, conversations, config, we
         if (wantsSse(req)) return res.status(409).json({ success: false, error: '原请求已完成，请读取会话记录，不会重复派发', idempotencyState: 'complete' });
         const replay = findCompletedTurn(conversations, ownerKey, claim);
         if (!replay) return res.status(410).json({ success: false, error: '原会话已过期，幂等结果无法恢复' });
-        return res.json({ success: true, ...replay, requestId: crypto.randomUUID(), idempotentReplay: true });
+        return res.json({ success: true, ...replay, requestId: req.askRequestId || crypto.randomUUID(), idempotentReplay: true });
       }
       if (claim.state !== 'processing') {
         return res.status(409).json({ success: false, error: claim.state === 'unknown' ? '原请求结果未知，请检查会话记录，不会自动重发' : '原请求仍在处理中', idempotencyState: claim.state });
@@ -791,6 +877,7 @@ function createInternalIdempotencyMiddleware({ ledger, conversations, config, we
             } else await ledger.markUnknown(claim.key, ownerKey);
             return originalJson(body);
           } catch (error) {
+            req.app.locals.operationsMetrics?.failAsk(req.askTrace, 'idempotency_persist_failed');
             res.status(503);
             return originalJson({ success: false, error: '结果已生成，但幂等状态未能保存；请检查会话记录后再操作', failureReason: 'idempotency_persist_failed', storeErrorCode: error.storageCauseCode || error.code || 'unknown' });
           }
@@ -870,12 +957,17 @@ async function handleJsonWebAgentAsk(context) {
       botContract: context.botContract,
       originalQuestion: context.question,
       applicationKey: context.applicationKey, ownerKey,
+      onDispatch: context.onDispatch,
+      observeEvent(event, count) {
+        observeAskEvent(context, event);
+        if (event.type === 'sources') context.operationsMetrics?.countSources(context.askTrace, count);
+      },
     });
+    context.operationsMetrics?.countSources(context.askTrace, result.sources.length);
     if (result.answerProfile) context.botProfile = result.answerProfile;
     const answer = sanitizeIMAAnswerText(result.answer) || noReliableContentAnswer();
     const evidence = answerEvidence(context, result.sourceKinds, result.sources.length, result.answer);
-    conversationStore.setUpstream(conversationId, result, ownerKey);
-    appendConversationTurn(conversationStore, {
+    saveAskTurn(context, {
       conversationId,
       question,
       answer,
@@ -883,7 +975,7 @@ async function handleJsonWebAgentAsk(context) {
       searchSummary: result.searchSummary,
       evidence,
       ownerKey,
-    });
+    }, result);
     observeExecution(context, 'answer_generated', 'success');
     return res.json({
       success: true,
@@ -895,6 +987,7 @@ async function handleJsonWebAgentAsk(context) {
       requestId,
     });
   } catch (error) {
+    failAsk(context, error);
     observeExecution(context, 'upstream_stream', 'failure', error);
     const timedOut = isTimedOut?.();
     return res.status(timedOut ? 504 : getErrorStatusCode(error)).json({
@@ -922,6 +1015,7 @@ async function handleStreamingWebAgentAsk(context) {
     ownerKey,
   } = context;
 
+  const extendedEvents = !req.isInternalProviderADeepAsk || req.query.presentation === 'chat_v1';
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -941,7 +1035,7 @@ async function handleStreamingWebAgentAsk(context) {
       const step = chat.processStep({ phase, status });
       const index = process.findIndex(item => item.stepId === step.stepId);
       if (index < 0) process.push(step); else process[index] = step;
-      writeSse(res, 'process', { ...step, requestId });
+      if (extendedEvents) writeSse(res, 'process', { ...step, requestId });
     };
     let searchSummary = '';
     let answer = '';
@@ -956,7 +1050,7 @@ async function handleStreamingWebAgentAsk(context) {
       ...botRoutingOptions(context.botContract, context.applicationKey, context.ownerKey),
       ...(context.botContract ? { originalQuestion: question } : {}),
       question: upstreamQuestion,
-      ...(context.modelSelection ? { modelSelection: context.modelSelection, sourceIntent, requestId,
+      ...(context.modelSelection ? { modelSelection: context.modelSelection, sourceIntent, requestId, kernelScopeRef: context.kernelScopeRef,
         onKernelCheckpoint: binding => context.onUpstreamBinding?.({ accountId, ...binding }) } : {}),
       signal,
       ...(context.accountLease ? { accountLease: context.accountLease } : {}),
@@ -971,12 +1065,17 @@ async function handleStreamingWebAgentAsk(context) {
       },
       ...upstream,
     })) {
+      observeAskEvent(context, event);
       if (event.answerProfile) {
         if (context.botContract) context.botProfile = event.answerProfile;
         sessionAnswerProfile = event.answerProfile;
         if (sessionId) context.onUpstreamBinding?.({ accountId, sessionId, sessionAnswerProfile });
       }
-      if (event.type === 'selection') { modelSelection = event.modelSelection; writeSse(res, 'selection', { modelSelection }); continue; }
+      if (event.type === 'selection') {
+        modelSelection = event.modelSelection;
+        if (extendedEvents) writeSse(res, 'selection', { modelSelection });
+        continue;
+      }
       if (event.type === 'done' && context.modelSelection) {
         citationMap = chat.mergeCitations(citationMap, event.citationMap); kernelEvidence = { webEvidence: event.webEvidence, webEvidenceStatus: event.webEvidenceStatus };
       }
@@ -1000,6 +1099,7 @@ async function handleStreamingWebAgentAsk(context) {
 
       if (event.type === 'sources') {
         sources.push(...(event.sources || []));
+        context.operationsMetrics?.countSources(context.askTrace, sources.length);
         sourceKinds.push(...normalizedSourceKinds(event));
         searchSummary = event.searchSummary || searchSummary;
         citationMap = chat.mergeCitations(citationMap, event.citationMap);
@@ -1012,12 +1112,12 @@ async function handleStreamingWebAgentAsk(context) {
       if (event.type === 'process') {
         const step = chat.processStep(event);
         if (step) emitStage(step.phase, step.status);
-        else writeSse(res, 'process', { ...event, requestId });
+        else if (extendedEvents) writeSse(res, 'process', { ...event, requestId });
       }
 
       if (event.type === 'suggestions' && !context.botContract) {
         suggestions = chat.suggestions(event.suggestions);
-        writeSse(res, 'suggestions', { suggestions, requestId });
+        if (extendedEvents) writeSse(res, 'suggestions', { suggestions, requestId });
       }
 
       if (event.type === 'delta') {
@@ -1046,10 +1146,9 @@ async function handleStreamingWebAgentAsk(context) {
     if (stages.has('answer')) emitStage('answer', 'completed');
     citationMap = chat.withDisplayNumbers(citationMap, answer);
     const answerForHistory = answer || noReliableContentAnswer();
+    context.operationsMetrics?.countSources(context.askTrace, sources.length);
     const evidence = answerEvidence(context, sourceKinds, sources.length, answer);
-    conversationStore.setUpstream(conversationId, { accountId, sessionId,
-      ...(sessionAnswerProfile ? { sessionAnswerProfile } : {}) }, ownerKey);
-    appendConversationTurn(conversationStore, {
+    saveAskTurn(context, {
       conversationId,
       question,
       answer: answerForHistory,
@@ -1058,13 +1157,19 @@ async function handleStreamingWebAgentAsk(context) {
       evidence,
       citationMap, suggestions, process, modelSelection, kernelEvidence,
       ownerKey,
-    });
-    await req.internalIdempotency?.complete(conversationId, answerForHistory);
+    }, { accountId, sessionId, ...(sessionAnswerProfile ? { sessionAnswerProfile } : {}) });
+    try {
+      await req.internalIdempotency?.complete(conversationId, answerForHistory);
+    } catch (error) {
+      context.operationsMetrics?.failAsk(context.askTrace, 'idempotency_persist_failed');
+      throw error;
+    }
     writeSse(res, 'done', { searchSummary, conversationId, requestId, ...evidence, ...(!context.botContract ? { citationMap, suggestions, process, ...(modelSelection ? { modelSelection, ...kernelEvidence } : {}) } : {}) });
     observeExecution(context, 'complete', 'success');
 
     return res.end();
   } catch (error) {
+    failAsk(context, error);
     observeExecution(context, 'upstream_stream', 'failure', error);
     writeSse(res, 'error', {
       error: signal?.aborted ? '请求处理超时，请稍后再试' : toUserSafeError(error),
@@ -1077,7 +1182,7 @@ async function handleStreamingWebAgentAsk(context) {
   }
 }
 
-async function collectWebAgentAnswer({ question, imaWebAgentClient, signal, upstream = {}, accountLease, mode, botContract, originalQuestion, applicationKey, ownerKey }) {
+async function collectWebAgentAnswer({ question, imaWebAgentClient, signal, upstream = {}, accountLease, mode, botContract, originalQuestion, applicationKey, ownerKey, onDispatch, observeEvent }) {
   let answer = '';
   let searchSummary = '';
   const sources = [];
@@ -1092,7 +1197,7 @@ async function collectWebAgentAnswer({ question, imaWebAgentClient, signal, upst
     ...botRoutingOptions(botContract, applicationKey, ownerKey),
     ...(botContract ? { originalQuestion } : {}),
     question,
-    signal,
+    signal, onDispatch,
     ...(accountLease ? { accountLease } : {}),
     ...(mode ? { mode } : {}),
     onSession(nextSessionId, metadata = {}) {
@@ -1104,6 +1209,7 @@ async function collectWebAgentAnswer({ question, imaWebAgentClient, signal, upst
     if (event.answerProfile) { answerProfile = event.answerProfile; sessionAnswerProfile = event.answerProfile; }
     if (event.type === 'profile') { answerProfile = event.answerProfile; continue; }
     if (event.type === 'route') {
+      observeEvent?.(event, sources.length);
       accountId = event.accountId || accountId;
       continue;
     }
@@ -1120,6 +1226,7 @@ async function collectWebAgentAnswer({ question, imaWebAgentClient, signal, upst
     if (event.type === 'delta') {
       answer += event.text || '';
     }
+    observeEvent?.(event, sources.length);
     if (event.type === 'done') terminals += 1;
   }
 
@@ -1251,14 +1358,18 @@ async function handleJsonAsk(context) {
   } = context;
 
   try {
+    context.onDispatch();
     const retrieval = await retrieveProviderSources(
       config.qaProvider === 'local-rag-mimo' ? localRagClient : imaClient,
       question,
     );
+    markAsk(context, 'firstUpstreamEventAt');
     const sources = retrieval.sources;
+    context.operationsMetrics?.countSources(context.askTrace, sources.length);
     if (sources.length === 0) {
+      markAsk(context, 'upstreamTerminalAt');
       const answer = noReliableContentAnswer();
-      appendConversationTurn(conversationStore, {
+      saveAskTurn(context, {
         conversationId,
         question,
         answer,
@@ -1281,15 +1392,17 @@ async function handleJsonAsk(context) {
     const messages = buildMessages({ question, history, sources, limits: config.limits });
     let answer = '';
     for await (const delta of mimoClient.streamAnswer(messages, { signal })) {
+      if (delta) markAsk(context, 'firstDeltaAt');
       answer += delta;
     }
 
+    markAsk(context, 'upstreamTerminalAt');
     const sanitizedAnswer = sanitizeKnowledgeBoundAnswer(answer);
     const fallbackAnswer = shouldUseLocalRagFallback(config.qaProvider, sanitizedAnswer, sources)
       ? buildLocalRagFallbackAnswer(question, sources)
       : '';
     const safeAnswer = fallbackAnswer || sanitizedAnswer || noReliableContentAnswer();
-    appendConversationTurn(conversationStore, {
+    saveAskTurn(context, {
       conversationId,
       question,
       answer: safeAnswer,
@@ -1308,6 +1421,7 @@ async function handleJsonAsk(context) {
       requestId,
     });
   } catch (error) {
+    failAsk(context, error);
     const timedOut = isTimedOut?.();
     return res.status(timedOut ? 504 : getErrorStatusCode(error)).json({
       success: false,
@@ -1343,16 +1457,20 @@ async function handleStreamingAsk(context) {
   writeSse(res, 'conversation', { conversationId, requestId });
 
   try {
+    context.onDispatch();
     const retrieval = await retrieveProviderSources(
       config.qaProvider === 'local-rag-mimo' ? localRagClient : imaClient,
       question,
     );
+    markAsk(context, 'firstUpstreamEventAt');
     const sources = retrieval.sources;
+    context.operationsMetrics?.countSources(context.askTrace, sources.length);
     writeSse(res, 'sources', { sources, conversationId, requestId });
 
     if (sources.length === 0) {
+      markAsk(context, 'upstreamTerminalAt');
       const answer = noReliableContentAnswer();
-      appendConversationTurn(conversationStore, {
+      saveAskTurn(context, {
         conversationId,
         question,
         answer,
@@ -1371,6 +1489,7 @@ async function handleStreamingAsk(context) {
     for await (const delta of mimoClient.streamAnswer(messages, {
       signal,
     })) {
+      if (delta) markAsk(context, 'firstDeltaAt');
       completeAnswerText += delta;
       pendingAnswerText += delta;
       const { flushable, pending } = splitFlushableAnswerText(pendingAnswerText);
@@ -1384,6 +1503,7 @@ async function handleStreamingAsk(context) {
       }
     }
 
+    markAsk(context, 'upstreamTerminalAt');
     const sanitizedCompleteAnswer = sanitizeKnowledgeBoundAnswer(completeAnswerText);
     const fallbackAnswer = shouldUseLocalRagFallback(config.qaProvider, sanitizedCompleteAnswer, sources)
       ? buildLocalRagFallbackAnswer(question, sources)
@@ -1394,7 +1514,7 @@ async function handleStreamingAsk(context) {
     }
 
     const answerForHistory = fallbackAnswer || sanitizedCompleteAnswer || finalText || noReliableContentAnswer();
-    appendConversationTurn(conversationStore, {
+    saveAskTurn(context, {
       conversationId,
       question,
       answer: answerForHistory,
@@ -1405,6 +1525,7 @@ async function handleStreamingAsk(context) {
     writeSse(res, 'done', { conversationId, requestId });
     return res.end();
   } catch (error) {
+    failAsk(context, error);
     writeSse(res, 'error', {
       error: signal?.aborted ? '请求处理超时，请稍后再试' : toUserSafeError(error),
       failureReason: signal?.aborted ? 'timeout' : classifyFailureReason(error),

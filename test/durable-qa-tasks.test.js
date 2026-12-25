@@ -710,6 +710,11 @@ test('binding journal repairs history after a binding write fault without repeat
   f.conversationStore.bindTaskUpstream = () => { throw new Error('synthetic disk failure'); };
   const { task } = await (await f.submit()).json();
   await until(() => !f.app.locals.durableQATasks.available);
+  const trace = f.app.locals.operationsMetrics.getAskTrace(task.id);
+  assert.equal(trace.status, 'indeterminate');
+  assert.equal(trace.failureReason, 'task_store_unavailable');
+  assert.equal(typeof trace.terminalAt, 'number');
+  assert.equal(trace.savedAt, null);
   const directory = f.app.locals.durableQATasks.store.directory;
   assert.equal(readTaskRecord(path.join(directory, `${task.id}.json`)).bindingPending, true);
   f.app.locals.durableQATasks.close();

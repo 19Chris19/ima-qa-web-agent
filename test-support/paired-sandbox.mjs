@@ -4,7 +4,7 @@ import fs from 'node:fs';import os from 'node:os';import path from 'node:path';i
 import {makeUpstream,wire,kb,sse} from './imapy-upstream.mjs';
 const require=createRequire(import.meta.url);
 const {AsyncAccountDirectory}=require('../src/async-account-directory');const {WebReadiness}=require('../src/web-readiness');const {IMAWebAgentPool}=require('../src/ima-web-agent-pool');const {IMAWebAgentClient}=require('../src/air/ima-web-agent-client');const {ConversationStore}=require('../src/conversation-store');const {createApp}=require('../src/app');const {registerAdminRoutes}=require('../src/admin-routes');const {knowledgeAgentContractDigest}=require('../src/ima-knowledge-agent-contract');const {createStatusServer}=require('../scripts/operations/status-server');const {createStatusReader}=require('../src/operations/status-proxy');
-export async function pairedSandbox({port=0,monitorPort=0,websiteUrl=null,slow=false,publicAccess=false,monitoring=true,delayMs=slow?45:0,directoryPath=null,mockUpstream=null}={}){
+export async function pairedSandbox({port=0,monitorPort=0,websiteUrl=null,slow=false,publicAccess=false,monitoring=true,delayMs=slow?45:0,directoryPath=null,mockUpstream=null,configure=()=>{}}={}){
  const dir=directoryPath||fs.mkdtempSync(path.join(os.tmpdir(),'provider-paired-synthetic-'));fs.chmodSync(dir,0o700);
  const directory=await new AsyncAccountDirectory({storePath:path.join(dir,'accounts.json'),keyPath:path.join(dir,'key'),keyMaterial:'synthetic-only-paired-key'}).initialize();
  if(!directoryPath) await directory.initializeWebMode('knowledge_agent');
@@ -25,6 +25,7 @@ export async function pairedSandbox({port=0,monitorPort=0,websiteUrl=null,slow=f
  readiness=new WebReadiness({directory,pool,mode:'knowledge_agent'});
  const store=new ConversationStore({persist:true,storePath:path.join(dir,'conversations.json')});
  const config={qaProvider:'ima-web-agent',mimo:{},webAgent:{webMode:'knowledge_agent',sharedKnowledgeBaseId:kb},imapy:{enabled:true,policyPath:path.join(dir,'policy.json')},conversations:{storePath:store.storePath},security:{apiToken:publicAccess?'':'synthetic-api',internalServiceToken:'synthetic-service',adminToken:''},concurrency:{maxConcurrentAsk:4,queueLimit:10},limits:{maxQuestionLength:2000},rateLimit:{windowMs:0,max:0}};
+ configure(config);
  const app=createApp({config,imaWebAgentClient:pool,conversationStore:store,webReadiness:readiness});
  await app.locals.imapyKernel.capabilities();const models=app.locals.imapyKernel.catalogs.get('synthetic-account').catalog.models;
  if(!directoryPath) app.locals.imapyKernel.setPolicy({defaultModelRef:models[0].modelRef,allowedModelRefs:models.map(m=>m.modelRef)});

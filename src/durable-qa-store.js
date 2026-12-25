@@ -36,6 +36,15 @@ function writePrivateJson(file, value) {
   }
 }
 
+// Implicit selection is frozen in input; the existing fingerprint still
+// represents only the original client request.
+function isImplicitModelTask(task) {
+  if (task.scope !== 'internal' || !task.input.modelSelection || !task.input.knowledge_scope_ref) return false;
+  const { modelSelection: _selection, ...requestInput } = task.input;
+  requestInput.knowledge_scope_ref = '';
+  return task.fingerprint === hash(JSON.stringify(requestInput));
+}
+
 class DurableQATaskStore {
   constructor({ directory, now = Date.now, maxTasks = 500, maxReceipts = 10000, maxBytes = 128 * 1024 * 1024,
     maxTaskBytes = 2 * 1024 * 1024, maxEvents = 10000, maxTaskReplayBytes = 16 * 1024 * 1024,
@@ -168,14 +177,14 @@ class DurableQATaskStore {
     return task;
   }
 
-  create({ ownerKey, scope, key, input, applicationKey = scope }) {
+  create({ ownerKey, scope, key, input, requestInput = input, applicationKey = scope }) {
     if (!validApplicationKey(applicationKey)) throw fault('invalid_application_identity', 400);
-    const existing = this.find(ownerKey, scope, key, input, applicationKey);
+    const existing = this.find(ownerKey, scope, key, requestInput, applicationKey);
     if (existing) return { task: existing, isNew: false };
     if (this.tasks.size >= this.maxReceipts || [...this.tasks.values()].filter(task => !task.eventsExpired).length >= this.maxTasks) throw this.capacity('admission', 'task_receipts');
     const task = { version: 1, id: crypto.randomUUID(), ownerKey, scope, applicationKey, keyHash: hash(key),
       requestKey: /^[a-f0-9]{64}$/u.test(key) ? key : hash(key),
-      fingerprint: hash(JSON.stringify(input)), input, status: 'queued', createdAt: this.now(), updatedAt: this.now(),
+      fingerprint: hash(JSON.stringify(requestInput)), input, status: 'queued', createdAt: this.now(), updatedAt: this.now(),
       trace: { receivedAt: this.now(), dispatchedAt: null, firstUpstreamEventAt: null, lastUpstreamActivityAt: null,
         lastUpstreamEventAt: null, rawUpstreamBytes: 0, rawUpstreamChunks: 0,
         terminalAt: null, terminalReason: null, subscriptions: 0, disconnects: 0, rotations: 0 }, events: [] };
@@ -282,4 +291,4 @@ class DurableQATaskStore {
   close() { this.available = false; this.release?.(); this.release = null; }
 }
 
-module.exports = { DurableQATaskStore, TERMINAL, RETENTION_MS, writePrivateJson, fault, hash, readTaskRecord: jsonl.readTaskRecord };
+module.exports = { isImplicitModelTask, DurableQATaskStore, TERMINAL, RETENTION_MS, writePrivateJson, fault, hash, readTaskRecord: jsonl.readTaskRecord };

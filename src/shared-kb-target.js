@@ -1,4 +1,3 @@
-const { parse } = require('parse5');
 
 const MAX_BYTES = 1_048_576;
 const PREFIX = 'window.__remixContext.streamController.enqueue(';
@@ -14,7 +13,7 @@ function parseShareUrl(input) {
   }
   return { url: `https://ima.qq.com/wiki/?shareId=${shareId}`, shareId };
 }
-function parseShareHtml(html, input) {
+async function parseShareHtml(html, input) {
   const { url, shareId } = parseShareUrl(input);
   if (Buffer.byteLength(html) > MAX_BYTES) throw failure('share_too_large');
   const scripts = [];
@@ -22,6 +21,7 @@ function parseShareHtml(html, input) {
     if (node.tagName === 'script') scripts.push((node.childNodes || []).map(n => n.value || '').join('').trim());
     for (const child of node.childNodes || []) visit(child);
   }
+  const { parse } = await import('parse5');
   visit(parse(html));
   // Read a JSON string in the known Remix transport; never evaluate the script.
   for (const script of scripts) {
@@ -73,7 +73,7 @@ async function resolveSharedTarget(input, options = {}) {
       }
     } finally { await reader.cancel().catch(() => {}); }
   }
-  const target = parseShareHtml(Buffer.concat(chunks).toString('utf8'), url);
+  const target = await parseShareHtml(Buffer.concat(chunks).toString('utf8'), url);
   if (options.expectedId && target.knowledgeBaseId !== String(options.expectedId)) throw failure('knowledge_base_mismatch');
   return target;
 }
