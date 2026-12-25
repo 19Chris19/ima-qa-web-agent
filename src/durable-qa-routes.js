@@ -1,8 +1,10 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const express = require('express');
 const chat = require('./chat-presentation');
 const { fault } = require('./durable-qa-store');
+const { selection, VERSION } = require('./imapy-kernel');
 
 function registerDurableQARoutes(app, { tasks, config, conversations, webReadiness,
   ordinaryAuth, internalAuth, requireApiToken, requireInternalServiceToken, getConversationOwnerKey, validateAskRequest, admit,
@@ -12,6 +14,14 @@ function registerDurableQARoutes(app, { tasks, config, conversations, webReadine
     ['/internal/provider-a/tasks', 'internal', internalAuth || requireInternalServiceToken(config.security?.internalServiceToken)],
   ]) {
     const router = express.Router();
+    const defaultApps = new Set((config.imapy?.defaultTaskApplications || []).map(id => 'application:' + id));
+    const library = config.webAgent?.sharedKnowledgeBaseId || config.webAgent?.knowledgeBaseId;
+    const configuredScope = library ? createHash('sha256').update(library).digest('hex') : '';
+    const sendTask = (res, task, isNew) => {
+      res.locals.acceptedAskTaskId = task.id;
+      res.setHeader('X-Request-Id', task.id);
+      return res.status(isNew ? 202 : 200).json({ task });
+    };
     router.use(auth);
     if (observeAskRequest) router.post('/', observeAskRequest(base, true));
     router.use((req, res, next) => {
@@ -47,34 +57,79 @@ function registerDurableQARoutes(app, { tasks, config, conversations, webReadine
       const input = { question: req.body.question, conversationId: validation.conversationId,
         retrieval_policy: validation.retrievalPolicy, knowledge_scope_ref: validation.knowledgeScopeRef, source_intent: validation.sourceIntent,
         ...(validation.botContract ? { botContract: validation.botContract } : {}),
-        ...(req.body.modelSelection !== undefined ? { modelSelection: require('./imapy-kernel').selection(req.body.modelSelection) } : {}) };
+        ...(req.body.modelSelection !== undefined ? { modelSelection: selection(req.body.modelSelection) } : {}) };
       if (input.modelSelection) {
         if (validation.botContract || (req.body.webSearch !== undefined && typeof req.body.webSearch !== 'boolean')) throw fault('model_selection_invalid', 400);
         if (scope === 'internal' && req.body.webSearch !== undefined && req.body.webSearch !== (input.source_intent === 'web_requested')) throw fault('model_selection_invalid',400);
         if (req.body.webSearch === true) input.source_intent = 'web_requested';
       } else if (req.body.webSearch !== undefined) throw fault('model_selection_invalid', 400);
+      const applicationKey = req.applicationKey || scope;
+      const owner = req.taskOwner;
+      let effectiveInput = input;
+      let defaultUpstream;
+      // Only the contract-free cohort has the evidence required for this rollout.
+      if (scope === 'internal' && defaultApps.has(applicationKey) && !input.modelSelection &&
+          !input.botContract && !input.retrieval_policy && !input.source_intent && !input.knowledge_scope_ref) {
+        const replay = tasks.store.find(owner, scope, key, input, applicationKey);
+        if (replay) return sendTask(res, tasks.store.publicTask(replay), false);
+        const conversation = conversations.require(input.conversationId, owner);
+        const upstream = conversations.getUpstream(input.conversationId, owner);
+        const bound = upstream.kernelVersion === VERSION;
+        const empty = !upstream.sessionId && !upstream.accountId && !upstream.kernelVersion && !conversation.turns.length;
+        if (bound || (config.imapy.defaultTasksEnabled && empty)) {
+          req.askProtocol = 'imapy';
+          if (conversation.activeRequest || tasks.hasUnfinishedConversation(input.conversationId, owner)) {
+            throw fault('conversation_busy', 409);
+          }
+          const kernel = app.locals.imapyKernel;
+          if (!kernel?.enabled || !kernel.policyReady) throw fault('model_kernel_unavailable', 409);
+          const choice = bound ? upstream.kernelCheckpoint?.selection :
+            { modelRef: kernel.policy.defaultModelRef, mode: 'quick' };
+          if (bound && (!upstream.accountId || !upstream.sessionId || !choice ||
+              upstream.kernelCheckpoint.attempts?.at(-1)?.status === 'pending')) {
+            throw fault('ima_web_dispatch_uncertain', 409);
+          }
+          if (!choice.modelRef) throw fault('model_selection_unavailable', 409);
+          const modelSelection = selection({ modelRef: choice.modelRef, mode: choice.mode });
+          const scopeRef = bound && upstream.kernelCheckpoint.knowledgeBaseId
+            ? createHash('sha256').update(upstream.kernelCheckpoint.knowledgeBaseId).digest('hex') : configuredScope;
+          if (!scopeRef || scopeRef !== configuredScope) throw fault('model_account_unavailable', 503);
+          await kernel.prepare(upstream, undefined, scopeRef);
+          const concurrentReplay = tasks.store.find(owner, scope, key, input, applicationKey);
+          if (concurrentReplay) return sendTask(res, tasks.store.publicTask(concurrentReplay), false);
+          kernel.validateRequest(modelSelection, upstream, false, scopeRef);
+          defaultUpstream = upstream;
+          effectiveInput = { ...input, knowledge_scope_ref: scopeRef, modelSelection };
+        }
+      }
       const existing = input.modelSelection && tasks.store.find(req.taskOwner, scope, key, input, req.applicationKey || scope);
       if (!existing && input.modelSelection) {
         const kernel = app.locals.imapyKernel;
         if (!kernel) throw fault('model_kernel_unavailable', 409);
         await kernel.prepare(conversations.getUpstream(input.conversationId, req.taskOwner));
       }
-      const result = tasks.submit({ ownerKey: req.taskOwner, scope, applicationKey: req.applicationKey || scope, key, input,
+      const result = tasks.submit({ ownerKey: owner, scope, applicationKey, key, input: effectiveInput, requestInput: input,
       validateInput() {
         if (!validation.botContract) return;
         assertBotMode(validation.botContract, conversations.require(input.conversationId, req.taskOwner).mode);
         assertBotPolicy(validation.botContract, botCompatibility);
       }, validateNew() {
+        if (!effectiveInput.modelSelection && scope === 'internal' && tasks.hasUnfinishedKernelTask(input.conversationId, owner)) {
+          throw fault('conversation_busy', 409);
+        }
         admit(req, res, scope);
         const conversation = conversations.require(input.conversationId, req.taskOwner);
         const upstream = conversations.getUpstream(input.conversationId, req.taskOwner);
-        if (input.modelSelection) app.locals.imapyKernel?.validateRequest(input.modelSelection, upstream, input.source_intent === 'web_requested');
+        if (defaultUpstream) {
+          if (conversation.activeRequest || tasks.hasUnfinishedConversation(input.conversationId, owner) ||
+              JSON.stringify(defaultUpstream) !== JSON.stringify(upstream) ||
+              (!upstream.kernelVersion && conversation.turns.length)) throw fault('conversation_busy', 409);
+          app.locals.imapyKernel.validateRequest(effectiveInput.modelSelection, upstream, false, effectiveInput.knowledge_scope_ref);
+        } else if (input.modelSelection) app.locals.imapyKernel?.validateRequest(input.modelSelection, upstream, input.source_intent === 'web_requested');
         else if (upstream.kernelVersion) throw fault('model_selection_required', 409);
         if (!validation.botContract && input.retrieval_policy === 'knowledge_agent' && conversation.mode !== 'knowledge_agent') throw fault('conversation_mode_conflict', 409);
       } });
-      res.locals.acceptedAskTaskId = result.task.id;
-      res.setHeader('X-Request-Id', result.task.id);
-      res.status(result.isNew ? 202 : 200).json({ task: result.task });
+      return sendTask(res, result.task, result.isNew);
     }));
     router.get('/', route((req, res) => {
       const { requestKey, conversationId } = req.query;

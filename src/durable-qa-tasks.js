@@ -1,6 +1,6 @@
 'use strict';
 
-const { DurableQATaskStore, TERMINAL, fault } = require('./durable-qa-store');
+const { DurableQATaskStore, TERMINAL, fault, isImplicitModelTask } = require('./durable-qa-store');
 const { safeTaskFailureReason } = require('./durable-qa-failure');
 const { DurableQAStreamBuffer } = require('./durable-qa-stream-buffer');
 
@@ -92,9 +92,9 @@ class DurableQATasks {
       (!TERMINAL.has(task.status) || task.completion || task.bindingPending));
   }
 
-  submit({ ownerKey, scope, applicationKey = scope, key, input, validateInput = () => {}, validateNew = () => {} }) {
+  submit({ ownerKey, scope, applicationKey = scope, key, input, requestInput = input, validateInput = () => {}, validateNew = () => {} }) {
     this.ensure();
-    const existing = this.store.find(ownerKey, scope, key, input, applicationKey);
+    const existing = this.store.find(ownerKey, scope, key, requestInput, applicationKey);
     if (existing) return { task: this.store.publicTask(existing), isNew: false };
     validateInput();
     const conversation = this.conversations.require(input.conversationId, ownerKey);
@@ -103,12 +103,23 @@ class DurableQATasks {
         (conversation.activeRequest && (activeTask?.ownerKey !== ownerKey || activeTask?.scope !== scope))) {
       throw fault('conversation_busy', 409);
     }
-    if (this.pending.size || !this.canSchedule({ scope, applicationKey, ownerKey, input })) throw fault('queue_full', 429);
+    if (this.pending.size || !this.canSchedule({ scope, applicationKey, ownerKey, input, ...(requestInput !== input ? { defaultModel: true } : {}) })) throw fault('queue_full', 429);
     validateNew();
-    const claim = this.store.create({ ownerKey, scope, applicationKey, key, input });
+    const claim = this.store.create({ ownerKey, scope, applicationKey, key, input, requestInput });
     this.startTrace(claim.task);
     this.schedule(claim.task);
     return { task: this.store.publicTask(claim.task), isNew: true };
+  }
+
+  hasUnfinishedKernelTask(conversationId, ownerKey) {
+    return [...this.store.tasks.values()].some(task => task.ownerKey === ownerKey &&
+      task.input.conversationId === conversationId && isImplicitModelTask(task) &&
+      (!TERMINAL.has(task.status) || task.completion || task.bindingPending));
+  }
+
+  kernelScopeRef(task) {
+    if (task.defaultModel || isImplicitModelTask(task)) return task.input.knowledge_scope_ref;
+    return undefined;
   }
 
   startTrace(task) {
@@ -138,8 +149,9 @@ class DurableQATasks {
       void Promise.resolve().then(async () => {
         const kernel = this.accountPool?.imapyKernel;
         if (!kernel) throw fault('model_kernel_unavailable');
-        await kernel.prepare(upstream);
-        kernel.validateRequest(task.input.modelSelection, upstream, task.input.source_intent === 'web_requested');
+        const scopeRef = this.kernelScopeRef(task);
+        await kernel.prepare(upstream, undefined, scopeRef);
+        kernel.validateRequest(task.input.modelSelection, upstream, task.input.source_intent === 'web_requested', scopeRef);
         this.preparedModels.add(task.id);
         if (this.available && this.store.tasks.get(task.id)?.status === 'queued') this.schedule(task);
       }).catch(error => { if (this.available && this.store.tasks.get(task.id)?.status === 'queued') this.terminal(task.id, 'failed', safeTaskFailureReason(error.code)); })
@@ -198,7 +210,7 @@ class DurableQATasks {
       };
       const response = this.response(task, () => turn);
       const streamBuffer = this.streamBuffers.get(task.id);
-      await this.execute({ task, askTrace, signal: controller.signal, res: response, conversationStore,
+      await this.execute({ task, askTrace, kernelScopeRef: this.kernelScopeRef(task), signal: controller.signal, res: response, conversationStore,
         accountLease,
         onUpstreamBinding: bindUpstream,
         onDispatch: () => {
@@ -249,7 +261,7 @@ class DurableQATasks {
       visitorKey: task.ownerKey, laneKey: task.input.conversationId };
     if (this.accountPool?.tryAcquireSlot) {
       const accountOptions = () => ({ ...this.routingOptions(task), ...this.conversations.getUpstream(task.input.conversationId, task.ownerKey),
-        ...(task.input.modelSelection ? { modelSelection: task.input.modelSelection, sourceIntent: task.input.source_intent } : {}),
+        ...(task.input.modelSelection ? { modelSelection: task.input.modelSelection, sourceIntent: task.input.source_intent, kernelScopeRef: this.kernelScopeRef(task) } : {}),
         mode: task.input.botContract ? this.conversations.require(task.input.conversationId, task.ownerKey).mode :
           task.input.retrieval_policy || this.conversations.require(task.input.conversationId, task.ownerKey).mode || this.mode, signal });
       options.isRunnable = () => this.accountPool.canAcquireSlot(accountOptions());

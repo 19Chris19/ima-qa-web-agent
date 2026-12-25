@@ -67,7 +67,7 @@ function createApp({
   const observeAskRequest = (entrypoint, taskSubmission = false) => (req, res, next) => {
     const receivedAt = Date.now();
     req.askRequestId = crypto.randomUUID();
-    const createTrace = () => operationsMetrics.startAsk(req.askRequestId, entrypoint, taskSubmission ? 'undetermined' : 'legacy', receivedAt);
+    const createTrace = () => operationsMetrics.startAsk(req.askRequestId, entrypoint, taskSubmission ? req.askProtocol || 'undetermined' : 'legacy', receivedAt);
     const trace = taskSubmission ? null : createTrace();
     req.askTrace = trace;
     res.setHeader('X-Request-Id', req.askRequestId);
@@ -166,11 +166,11 @@ function createApp({
         conversations, queue: askQueue, accountPool: imaWebAgentClient, operationsMetrics,
         mode: webReadiness?.mode || config.webAgent?.mode,
         routingOptions: task => botRoutingOptions(task.input.botContract, task.applicationKey || task.scope, task.ownerKey),
-        execute: ({ task, askTrace, signal, res, accountLease, conversationStore: taskConversations, onDispatch, onUpstreamEvent, onUpstreamBinding, onUpstreamActivity }) => dispatchAsk({
+        execute: ({ task, askTrace, kernelScopeRef, signal, res, accountLease, conversationStore: taskConversations, onDispatch, onUpstreamEvent, onUpstreamBinding, onUpstreamActivity }) => dispatchAsk({
           config, imaClient, imaWebAgentClient, localRagClient, mimoClient, isSse: true,
           history: conversations.getHistory(task.input.conversationId, task.ownerKey),
           question: task.input.question,
-          modelSelection: task.input.modelSelection,
+          modelSelection: task.input.modelSelection, kernelScopeRef,
           upstreamQuestion: !task.input.modelSelection && task.input.source_intent === 'web_requested' ? `${task.input.question}${WEB_REQUESTED_SUFFIX}` : task.input.question,
           sourceIntent: task.input.source_intent, requestId: task.id, req: {}, res, signal,
           askTrace,
@@ -403,6 +403,12 @@ function createApp({
         conversationId = conversations.create(ownerKey, { mode: validation.botContract ? botMode(validation.botContract) : validation.retrievalPolicy || webReadiness?.mode }).conversationId;
       }
       try {
+        if (req.isInternalProviderADeepAsk &&
+            config.imapy?.defaultTaskApplications?.includes(req.applicationKey?.slice(12)) &&
+            (conversations.getUpstream(conversationId, ownerKey).kernelVersion ||
+             durableTasks?.hasUnfinishedKernelTask(conversationId, ownerKey))) {
+          throw taskFault('kernel_task_route_required', 409);
+        }
         if (validation.botContract) assertBotMode(validation.botContract, conversations.require(conversationId, ownerKey).mode);
         if (!validation.botContract && validation.retrievalPolicy === 'knowledge_agent' &&
             conversations.require(conversationId, ownerKey).mode !== 'knowledge_agent') {
@@ -418,6 +424,7 @@ function createApp({
         }
       }
     } catch (error) {
+      if (error.code === 'kernel_task_route_required') operationsMetrics.failAsk(askTrace, error.code);
       return rejectAskRequest({
         req,
         res,
@@ -1043,7 +1050,7 @@ async function handleStreamingWebAgentAsk(context) {
       ...botRoutingOptions(context.botContract, context.applicationKey, context.ownerKey),
       ...(context.botContract ? { originalQuestion: question } : {}),
       question: upstreamQuestion,
-      ...(context.modelSelection ? { modelSelection: context.modelSelection, sourceIntent, requestId,
+      ...(context.modelSelection ? { modelSelection: context.modelSelection, sourceIntent, requestId, kernelScopeRef: context.kernelScopeRef,
         onKernelCheckpoint: binding => context.onUpstreamBinding?.({ accountId, ...binding }) } : {}),
       signal,
       ...(context.accountLease ? { accountLease: context.accountLease } : {}),

@@ -525,3 +525,17 @@ test('loadRuntimeEnv loads the local runtime env file without exposing values', 
   assert.equal(env.PORT, '3117');
   assert.equal(env.IMA_QA_PROVIDER, 'ima-web-agent');
 });
+
+test('internal default model rollout is off unless enabled and parses only application IDs', () => {
+  const defaults = getConfig(completeEnv()).imapy;
+  assert.equal(defaults.defaultTasksEnabled, false);
+  assert.deepEqual(defaults.defaultTaskApplications, []);
+  const configured = getConfig(completeEnv({
+    IMA_IMAPY_DEFAULT_TASKS_ENABLED: '1',
+    IMA_IMAPY_DEFAULT_TASK_APPLICATIONS: 'bot, another-app',
+  })).imapy;
+  assert.equal(configured.defaultTasksEnabled, true);
+  assert.deepEqual(configured.defaultTaskApplications, ['bot', 'another-app']);
+  assert.throws(() => getConfig(completeEnv({ IMA_IMAPY_DEFAULT_TASK_APPLICATIONS: 'application:bot' })),
+    /IMA_IMAPY_DEFAULT_TASK_APPLICATIONS/);
+});
