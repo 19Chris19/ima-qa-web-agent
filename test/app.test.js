@@ -2351,9 +2351,22 @@ test('protected native SSE binds scope, preserves original question, and records
   const fakeAgent = { async *streamAsk(options) {
     calls.push(options);
     yield { type: 'session', sessionId: 'synthetic-session' };
-    yield { type: 'sources', sources: [{ index: 1, title: 'Synthetic knowledge', snippet: 'Evidence' }, { index: 2, title: 'Synthetic web', snippet: 'Evidence' }], sourceKinds: ['knowledge', 'web'] };
-    yield { type: 'delta', text: 'Synthetic answer [1] [2]' };
-    yield { type: 'done' };
+    const { parseIMAWebAgentStream } = require('../src/ima-upstream-protocol');
+    const { classifyIMAKnowledgeAgentSource } = require('../src/ima-knowledge-agent-contract');
+    const frames = [
+      ['MESSAGE', { Text: 'Synthetic answer [1](@context-ref?id=4) and [2](@context-ref?id=7)' }],
+      ['CONTEXT_REFERENCES', {
+        4: [{ sourceType: 1, title: 'Synthetic knowledge', media_id: 'synthetic-material', knowledgeBaseId }],
+        7: [{ sourceType: 0, title: 'Synthetic web', jumpUrl: 'https://example.org/evidence' }],
+      }],
+      ['COMPLETED', { Code: 0 }],
+    ];
+    const response = new Response(frames.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join(''));
+    yield* parseIMAWebAgentStream(response, {
+      sourceClassifier: (item, event) => classifyIMAKnowledgeAgentSource(item, {
+        expectedKnowledgeScopeRef: scope, sourceEventName: event.eventName,
+      }).kind,
+    });
   } };
   const headers = { Authorization: 'Bearer synthetic-service-token', 'Content-Type': 'application/json', Accept: 'text/event-stream', 'X-IMA-Client-Id': 'synthetic-web-user', 'Idempotency-Key': 'synthetic-request-1' };
   const body = { question: 'Synthetic original question', retrieval_policy: 'knowledge_agent', knowledge_scope_ref: scope, source_intent: 'web_requested' };
@@ -2369,7 +2382,9 @@ test('protected native SSE binds scope, preserves original question, and records
       assert.match(events, /event: done/u);
       assert.match(events, /"source_intent":"web_requested"/u);
       assert.match(events, /"answer_basis":"mixed"/u);
+      assert.match(events, /"source_count":2/u);
       assert.match(events, /"knowledge_source_count":1/u);
+      assert.match(events, /"context:7"/u);
       assert.match(events, /"web_source_count":1/u);
       const conversationId = /"conversationId":"([^"]+)"/u.exec(events)?.[1];
       const detail = await fetch(`${baseUrl}/api/conversations/${conversationId}`, { headers: { 'X-IMA-Client-Id': 'synthetic-web-user' } });
@@ -2378,6 +2393,7 @@ test('protected native SSE binds scope, preserves original question, and records
       assert.equal(history.messages[1].source_intent, 'web_requested');
       assert.equal(history.messages[1].answer_basis, 'mixed');
       assert.equal(history.messages[1].web_source_count, 1);
+      assert.equal(history.messages[1].source_count, 2);
       const duplicate = await fetch(`${baseUrl}/internal/provider-a/deep-ask`, { method: 'POST', headers, body: JSON.stringify(body) });
       assert.equal(duplicate.status, 409);
       assert.equal((await duplicate.json()).idempotencyState, 'complete');

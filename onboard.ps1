@@ -1,4 +1,7 @@
 $ErrorActionPreference = 'Stop'
+foreach ($name in @('NODE_OPTIONS', 'NODE_PATH', 'NODE_TLS_REJECT_UNAUTHORIZED')) {
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+}
 $root = $PSScriptRoot
 $version = 'v22.22.3'
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
