@@ -16,7 +16,7 @@
 
 ## 原生问答请求
 
-先在管理页选择 `knowledge_agent`，并确认 `GET /internal/provider-a/capacity` 的 `schemaVersion === 1`、`features.knowledge_agent_keyed_sse_v1 === true` 且 `policies.knowledge_agent.max_concurrent > 0`。前两项证明带幂等键的原生流式合同可用；容量反映当前模式下有资格的独立账号数，和健康检查、账号总数不是一回事。`features.source_intent_web_requested_v1` 单独表示本轮联网意图合同是否可用。合同缺失或容量为零时应提示管理员处理，不要自动调用 IMA 做探测。已有经典模式会话不能静默转换；切换模式后新建会话。
+先在管理页选择 `knowledge_agent`，并确认 `GET /internal/provider-a/capacity` 的 `schemaVersion === 1`、`features.knowledge_agent_keyed_sse_v1 === true` 且 `policies.knowledge_agent.max_concurrent > 0`。前两项证明带幂等键的原生流式合同可用；容量反映当前模式下有资格的独立账号数，和健康检查、账号总数不是一回事。`features.source_intent_web_requested_v1` 单独表示本轮联网意图合同是否可用。合同缺失或容量为零时应提示管理员处理，不要自动调用 IMA 做探测。已有经典模式会话不能静默转换；切换模式后新建会话。容量响应的可选 `expiredAccounts` 是完整快照中确认登录已过期且当前可处理的账号数。字段缺席表示未知，客户端不能把缺席当作零。
 
 服务端向深查接口发送 JSON：
 
@@ -34,7 +34,7 @@
 
 ## 流式与历史
 
-SSE 事件为 `conversation`（获得 `conversationId`）、`sources`、任意个 `delta`、以及唯一的 `done` 或 `error`。正文按 `delta.text` 原序拼接；没有 `done` 或收到 `error` 时不可显示为完整回答。`done` 和随后读取的助手历史消息包含：
+默认 SSE 事件为 `conversation`（获得 `conversationId`）、`sources`、任意个 `delta`、以及唯一的 `done` 或 `error`。正文按 `delta.text` 原序拼接；没有 `done` 或收到 `error` 时不可显示为完整回答。需要聊天展示事件的调用方可请求 `/internal/provider-a/deep-ask?presentation=chat_v1`，以接收该请求原本可用的额外事件（如 `process`、`suggestions`）。`done` 和随后读取的助手历史消息包含：
 
 - `source_intent`：`web_requested` 或空字符串。
 - `answer_basis`：`knowledge`、`web`、`mixed` 或 `agent_general`；这是已识别来源类别，不是质量分数。

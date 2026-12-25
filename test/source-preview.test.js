@@ -40,11 +40,11 @@ test('rejects local, tailnet, reserved, mapped and transition addresses; pins DN
   assert.equal(calls, 0);
   await assert.rejects(network.pinnedAddress(new URL('https://public.example'), async () => [{ address: '8.8.8.8', family: 4 }, { address: '10.0.0.1', family: 4 }]));
 });
-test('head parsing selects declared share image only; ignores body images, scripts and unsafe URLs', () => {
+test('head parsing selects declared share image only; ignores body images, scripts and unsafe URLs', async () => {
   const head = html => network.coverFromHead(Buffer.from(html), 'https://example.com/page');
-  assert.equal(head('<head><meta property="og:image" content="/cover.png"><script>fetch("/secret")</script></head><body><img src="/other.png">'), 'https://example.com/cover.png');
-  assert.equal(head('<head></head><body><meta property="og:image" content="/body.png">'), '');
-  assert.equal(head('<head><meta property="og:image" content="http://127.0.0.1/x"><meta name="twitter:image" content="/safe.png"></head>'), 'https://example.com/safe.png');
+  assert.equal(await head('<head><meta property="og:image" content="/cover.png"><script>fetch("/secret")</script></head><body><img src="/other.png">'), 'https://example.com/cover.png');
+  assert.equal(await head('<head></head><body><meta property="og:image" content="/body.png">'), '');
+  assert.equal(await head('<head><meta property="og:image" content="http://127.0.0.1/x"><meta name="twitter:image" content="/safe.png"></head>'), 'https://example.com/safe.png');
   assert.equal(network.imageType(image), 'image/png');
   assert.equal(network.imageType(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')), '');
   const bomb = Buffer.from(image); bomb.writeUInt32BE(0x7fffffff, 16); assert.equal(network.imageType(bomb), '');
@@ -171,4 +171,14 @@ test('preview HTTP routes authorize before cache reads and serve only bounded im
   const denied = await fetch(`${base}?${params}`, { headers: { 'x-owner': 'bob' } }); assert.equal(denied.status, 404); assert.equal(reads, 0);
   const meta = await fetch(`${base}?${params}`, { headers: { 'x-owner': 'alice' } }); assert.equal((await meta.json()).imageKind, 'cover');
   const png = await fetch(`${base}/image?${params}`, { headers: { 'x-owner': 'alice' } }); assert.equal(png.headers.get('content-type'), 'image/png'); assert.equal((await png.arrayBuffer()).byteLength, image.length); assert.equal(png.headers.get('cache-control'), 'no-store');
+});
+
+test('production HTML parser is patched and preserves Unicode and entities in cover URLs', async () => {
+  const { packages } = require('../package-lock.json');
+  const version = packages['node_modules/parse5'].version.split('.').map(Number);
+  const [major, minor, patch] = version;
+  assert.ok(major > 8 || (major === 8 && (minor > 1 || (minor === 1 && patch >= 1))));
+  assert.equal(await network.coverFromHead(
+    Buffer.from('<meta property="og:image" content="/封面📘.png?a=1&amp;b=2">'), 'https://example.com/page'),
+  'https://example.com/%E5%B0%81%E9%9D%A2%F0%9F%93%98.png?a=1&b=2');
 });

@@ -1,3 +1,4 @@
+const { matchesKnowledgeScope } = require('./imapy-kernel');
 const { createHash } = require('node:crypto');
 const { normalizeElasticScheduling, ElasticAccountScheduler } = require('./elastic-account-scheduler');
 const { accountDescriptor } = require('./elastic-validation');
@@ -304,7 +305,8 @@ class IMAWebAgentPool {
   }
 
   _requestEligible(account, options) {
-    return (!options.modelSelection || this.imapyKernel?.supports(account, options.modelSelection, options.sourceIntent === 'web_requested', true)) && this.persistenceReady() && !account.client.pendingCredentialPersistence && !account.client.credentialWritesSuspended
+    return matchesKnowledgeScope(account, options.kernelScopeRef) &&
+      (!options.modelSelection || this.imapyKernel?.supports(account, options.modelSelection, options.sourceIntent === 'web_requested', true)) && this.persistenceReady() && !account.client.pendingCredentialPersistence && !account.client.credentialWritesSuspended
       && !(options.mode === 'knowledge_agent' && this.webReadiness && !this.webReadiness(account))
       && !(options.retrievalPolicy && this.policyEligibility && !this.policyEligibility(account, options));
   }

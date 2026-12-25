@@ -3,7 +3,7 @@ const { normalizeApplicationScheduling } = require('./application-scheduling');
 const { DEFAULTS: ELASTIC_DEFAULTS, normalizeElasticScheduling } = require('./elastic-account-scheduler');
 const path = require('node:path');
 const { parseShareUrl } = require('./shared-kb-target');
-const { normalizeApplicationMappings } = require('./application-identity');
+const { normalizeApplicationMappings, validApplicationKey } = require('./application-identity');
 
 const DEFAULT_MIMO_BASE_URL = 'https://token-plan-cn.xiaomimimo.com/v1';
 const DEFAULT_MIMO_MODEL = 'mimo-v2.5';
@@ -350,6 +350,10 @@ function getConfig(env = process.env) {
     applications = normalizeApplicationMappings(
       readEnv(env, 'IMA_QA_APPLICATIONS_JSON') ? JSON.parse(readEnv(env, 'IMA_QA_APPLICATIONS_JSON')) : [], applicationSecurity);
   } catch { throw new ConfigError('IMA_QA_APPLICATIONS_JSON contains an invalid or duplicate application mapping'); }
+  const defaultTaskApplications = readEnv(env, 'IMA_IMAPY_DEFAULT_TASK_APPLICATIONS').split(',').map(id => id.trim()).filter(Boolean);
+  if (defaultTaskApplications.length > 64 || defaultTaskApplications.some(id => !validApplicationKey('application:' + id))) {
+    throw new ConfigError('IMA_IMAPY_DEFAULT_TASK_APPLICATIONS must contain valid application IDs');
+  }
   const qaProvider = parseProvider(readEnv(env, 'IMA_QA_PROVIDER'));
   const accountStorePath =
     readEnv(env, 'IMA_WEB_AGENT_ACCOUNT_STORE_PATH') || DEFAULT_WEB_AGENT_ACCOUNT_STORE_PATH;
@@ -401,7 +405,8 @@ function getConfig(env = process.env) {
       maxSnippetLength: 900,
       maxSourceContentLength: 1800,
     },
-    imapy: { enabled: readEnv(env, 'IMA_IMAPY_ENABLED') === '1', policyPath: readEnv(env, 'IMA_IMAPY_MODEL_POLICY_PATH'), deviceContextPath: readEnv(env, 'IMA_IMAPY_DEVICE_CONTEXT_PATH') },
+    imapy: { enabled: readEnv(env, 'IMA_IMAPY_ENABLED') === '1',
+      defaultTasksEnabled: readEnv(env, 'IMA_IMAPY_DEFAULT_TASKS_ENABLED') === '1', defaultTaskApplications, policyPath: readEnv(env, 'IMA_IMAPY_MODEL_POLICY_PATH'), deviceContextPath: readEnv(env, 'IMA_IMAPY_DEVICE_CONTEXT_PATH') },
     security: {
       ...applicationSecurity,
       applications,

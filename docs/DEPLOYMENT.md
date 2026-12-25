@@ -79,6 +79,12 @@ docker compose logs -f ima-qa-web
 
 VoiceRAG 在自己的 `.env` 将同一个值设为 `VOICE_RAG_PROVIDER_A_TOKEN`，并只通过容器私网地址请求该入口。不要用 `IMA_QA_API_TOKEN` 或 `IMA_QA_ADMIN_TOKEN` 代替它。Nginx 必须对 `/internal/` 返回 404，不能将此路径暴露到互联网。
 
+### 按请求号排查问答
+
+使用响应 JSON 或 SSE 里的 `requestId`，也可取响应头 `X-Request-Id`。任务使用 `task.id`。在收到请求的实例上，通过管理凭证访问 `GET /api/admin/ask-traces/<requestId>`。记录按进入顺序保留最近 512 条，达到上限覆盖最早的记录，进程重启后内存记录清空。
+
+各阶段使用 Unix 毫秒时间戳，`null` 表示未观察到。记录包含入口、协议、收件及受理、借号、派发、首个上游事件、首段正文、上游终态、来源数、保存、对方断开和最终结果。任务流订阅断开可以独立于任务终态发生。保存时刻反映会话存储返回成功，是否持久化取决于部署配置。只有受鉴权的问答和任务提交进入这项观测。记录只含固定分类和计数，不含问题、答案、来源标题、账号、凭证或异常原文。
+
 ### 直接用 Node 运行（桌面维护机）
 
 ```bash

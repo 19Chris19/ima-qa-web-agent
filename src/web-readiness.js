@@ -56,11 +56,22 @@ class WebReadiness {
 
   snapshot() {
     const rows = this.directory.listAccounts();
+    const poolById = new Map(this.pool.accounts.map(account => [account.id, account]));
+    const rowIds = new Set(rows.map(row => row.id));
+    const complete = this.directory.persistenceReady === true && rows.length === this.pool.accounts.length &&
+      poolById.size === rows.length && rowIds.size === rows.length &&
+      rows.every(row => typeof row.id === 'string' && row.id && poolById.has(row.id) && row.health?.last_check_code);
+    let expiredAccounts = 0;
     const states = rows.map(row => {
-      const account = this.pool.accounts.find(a => a.id === row.id);
+      const account = poolById.get(row.id);
       const job = this.jobs.get(row.id);
       const qualified = account && validProof(account);
       const needsLogin = ['auth_expired', 'auth_rejected'].includes(row.health?.last_check_code);
+      if (complete && row.health.last_check_code === 'auth_expired' && !job?.running &&
+          !account.disabled && !account.maintenanceOperation && !account.activeRequests &&
+          !(account.cooldownUntil > this.pool.now()) && row.status !== 'disabled') {
+        expiredAccounts++;
+      }
       const maxConcurrent = account ? (this.pool.accountCapacity?.(account, { mode: this.mode }) ?? account.maxConcurrent ?? 1) : 1;
       const schedulable = Boolean(this.directory.persistenceReady !== false && account && !account.disabled && !account.maintenanceOperation &&
         !needsLogin &&
@@ -89,6 +100,7 @@ class WebReadiness {
       schedulable: this.pool.availableCapacity?.(states.reduce((sum, state) => sum + state.availableSlots, 0)) ?? states.reduce((sum, state) => sum + state.availableSlots, 0),
       eligibleAccounts: eligible.length, schedulableAccounts: states.filter(a => a.schedulable).length,
       totalAccounts: this.pool.accounts.length,
+      ...(complete ? { expiredAccounts } : {}),
       totalSlots: this.pool.capCapacity?.(this.pool.accounts.reduce((sum, account) => sum + (this.pool.accountCapacity?.(account, { mode: this.mode }) ?? account.maxConcurrent ?? 1), 0)) ?? this.pool.accounts.reduce((sum, account) => sum + (account.maxConcurrent || 1), 0),
       pending: states.filter(a => !a.qualified).length, accounts: states };
   }

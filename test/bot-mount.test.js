@@ -47,6 +47,7 @@ async function fixture(t, options = {}) {
       { id: 'bot', apiTokens: ['synthetic-bot-api'], internalServiceTokens: ['synthetic-bot-internal'] },
       { id: 'other', apiTokens: ['synthetic-other-api'], internalServiceTokens: ['synthetic-other-internal'] },
     ] },
+    ...(options.defaultImapy ? { imapy: { enabled: true, defaultTasksEnabled: true, defaultTaskApplications: ['bot'] } } : {}),
     conversations: { storePath: store.storePath }, limits: { maxQuestionLength: 2000 },
     concurrency: { maxConcurrentAsk: 1, queueLimit: options.queueLimit ?? 10, requestTimeoutMs: 10000 },
     rateLimit: { windowMs: 0, max: 0 } };
@@ -803,4 +804,33 @@ test('intent suffix shares the prompt budget and L0 counters describe only compl
   assert.equal(result.l0_injected_count, f.calls[0].question.match(/Synthetic speaker:/gu).length);
   assert.equal(result.l0_omitted_count, 300 - result.l0_injected_count);
   assert.equal(f.store.getDetail(f.cid, f.owner).messages[1].l0_source_count, 300);
+});
+
+test('rollout leaves extended knowledge_agent on legacy for plain and web intent', async t => {
+  for (const source_intent of ['', 'web_requested']) {
+    const f = await fixture(t, { mode: 'knowledge_agent', defaultImapy: true });
+    const create = await f.request('/api/conversations', { method: 'POST', body: '{}' }, 'synthetic-bot-api');
+    const conversationId = (await create.json()).conversation.conversationId;
+    const body = { conversationId, retrieval_policy: 'knowledge_agent', source_intent };
+    const route = '/internal/provider-a/tasks', token = 'synthetic-bot-internal';
+    const posted = await f.post(route, body, hash('synthetic-pa2'), {}, token);
+    assert.equal(posted.status, 202);
+    const { task } = await posted.json();
+    assert.equal(task.modelSelection, undefined);
+    let snapshot;
+    await until(async () => {
+      snapshot = await (await f.request(route + '/' + task.id, {}, token)).json();
+      return snapshot.task.status === 'succeeded';
+    });
+    const done = snapshot.snapshot.events.find(event => event.event === 'done').data;
+    assert.equal(done.source_intent, source_intent);
+    assert.equal(done.knowledge_source_count, 1);
+    assert.equal(done.web_source_count, 0);
+    assert.equal(done.l0_context_count, 1);
+    assert.equal(f.calls[0].question.match(/Retrieve verifiable web evidence/gu)?.length || 0, source_intent ? 1 : 0);
+    assert.equal((await f.post(route, body, hash('synthetic-pa2'), {}, token)).status, 200);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.consumed.length, 1);
+    assert.equal(f.app.locals.operationsMetrics.getAskTrace(task.id).protocol, 'legacy');
+  }
 });

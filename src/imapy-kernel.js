@@ -23,6 +23,12 @@ function protocolPrincipal(value){
  return createHash('sha256').update('provider-imapy-principal-v1\0'+value).digest('hex');
 }
 
+function matchesKnowledgeScope(account, scopeRef) {
+  if (scopeRef === undefined) return true;
+  const library = account.knowledgeBaseId || account.client.knowledgeBaseId;
+  return Boolean(library && createHash('sha256').update(library).digest('hex') === scopeRef);
+}
+
 class ImapyKernel {
   constructor({ pool, enabled = false, policyPath = '', deviceContextPath = '', now = Date.now, deviceProvider,
     protocolFactory = opts => new IMAWebProtocolClient(opts) }) {
@@ -153,22 +159,35 @@ class ImapyKernel {
         contextReady: Boolean(this.device(a)), catalogCurrent: Boolean(c && c.key === this.key(a) && c.expiresAt > this.now()),
         models: c?.catalog.models.map(m => ({ modelRef: m.modelRef, name: m.name, modes: Object.keys(m.modes) })) || [] }; }) };
   }
-  async prepare(upstream = {}, signal) {
+  eligibleAccounts(upstream, scopeRef) {
+    return this.pool.accounts.filter(a => this.baseEligible(a) && (!upstream.accountId || a.id === upstream.accountId) &&
+      matchesKnowledgeScope(a, scopeRef));
+  }
+  async prepare(upstream = {}, signal, scopeRef) {
     if (!this.enabled) throw fault('model_kernel_unavailable');
-    for (const a of this.pool.accounts.filter(a => this.baseEligible(a) && (!upstream.accountId || a.id === upstream.accountId))) {
+    for (const a of this.eligibleAccounts(upstream, scopeRef)) {
+      if (scopeRef !== undefined && !this.device(a)) continue;
       try { await this.catalog(a, signal); } catch { /* No credentials are refreshed; admission validates the result. */ }
     }
   }
-  validateRequest(value, upstream, web) {
+  validateRequest(value, upstream, web, scopeRef) {
     const s = selection(value);
     if (upstream.sessionId && upstream.kernelVersion !== VERSION) throw fault('legacy_session_model_selection_unavailable');
     if (!this.enabled || !this.policyReady) throw fault('model_kernel_unavailable');
-    if (!this.pool.accounts.some(a => (!upstream.accountId || a.id === upstream.accountId) && this.supports(a, s, web))) throw fault('model_selection_unavailable');
+    const eligible = this.eligibleAccounts(upstream, scopeRef);
+    if (scopeRef !== undefined) {
+      if (!eligible.length) throw fault('model_account_unavailable', 503);
+      if (!eligible.some(a => this.device(a))) throw fault('model_device_context_missing', 503);
+    }
+    if (!eligible.some(a => this.supports(a, s, web))) throw fault('model_selection_unavailable');
     return s;
   }
   async *stream(a, options) {
     const selected = selection(options.modelSelection), key = this.key(a), signal = options.signal;
     const web = options.sourceIntent === 'web_requested';
+    if (!matchesKnowledgeScope(a, options.kernelScopeRef)) {
+      throw fault('model_account_unavailable', 503);
+    }
     await this.catalog(a, signal);
     if (!this.supports(a, selected, web)) throw fault('model_selection_unavailable');
     const principal=protocolPrincipal(a.principalFingerprint);if(!principal)throw fault('model_principal_unproved');
@@ -214,4 +233,4 @@ class ImapyKernel {
     }
   }
 }
-module.exports = { ImapyKernel, selection, VERSION };
+module.exports = { ImapyKernel, selection, VERSION, matchesKnowledgeScope };

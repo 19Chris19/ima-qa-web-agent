@@ -26,3 +26,26 @@ test('qualification binding tolerates object-key order only; real state changes 
 test('production status reader refuses missing or synthetic provenance; preview must explicitly opt in',async()=>{
  const {createStatusReader}=require('../src/operations/status-proxy');const read=async()=>Response.json({schema:'provider_status_v1',synthetic:true,observedAt:Date.now(),state:'normal'});await assert.rejects(createStatusReader({read})(),/source_mismatch/);assert.equal((await createStatusReader({read,expectedSynthetic:true})()).synthetic,true);await assert.rejects(createStatusReader({read:async()=>Response.json({schema:'provider_status_v1',observedAt:Date.now()})})(),/source_mismatch/);
 });
+
+test('ask trace identifies a durable imapy execution by task ID', async t => {
+  const f = await setup(t);
+  const conversationId = (await f.api('/api/conversations', {})).value.conversation.conversationId;
+  const result = await done(f, {
+    question: 'Synthetic trace question', conversationId,
+    modelSelection: { modelRef: f.models[0].modelRef, mode: 'quick' },
+  });
+  assert.equal(result.task.status, 'succeeded');
+  const { status, value: trace } = await f.api('/api/admin/ask-traces/' + result.id);
+  assert.equal(status, 200);
+  assert.equal(trace.requestId, result.id);
+  assert.equal(trace.entrypoint, '/api/tasks');
+  assert.equal(trace.protocol, 'imapy');
+  assert.equal(trace.status, 'succeeded');
+  assert.equal(trace.failureReason, null);
+  assert.ok(Number.isSafeInteger(trace.sourceCount));
+  for (const field of ['receivedAt', 'admittedAt', 'accountAcquiredAt', 'dispatchedAt',
+    'firstUpstreamEventAt', 'firstDeltaAt', 'upstreamTerminalAt', 'savedAt', 'terminalAt']) {
+    assert.equal(typeof trace[field], 'number', field);
+  }
+  assert.doesNotMatch(JSON.stringify(trace), /Synthetic trace question|modelRef|accountId/);
+});
